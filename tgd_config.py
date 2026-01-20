@@ -18,6 +18,7 @@ cfg.read(CONFIG_FILE)
 api_id = cfg.getint("telegram", "api_id")
 api_hash = cfg.get("telegram", "api_hash")
 session = cfg.get("telegram", "session")
+bot_token = cfg.get("telegram", "bot_token")
 
 TARGET_GROUP = cfg.get("groups", "target_group")
 SOURCE_GROUPS = [
