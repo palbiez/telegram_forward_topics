@@ -14,7 +14,7 @@
 *.conf
 *.json
 *.old
-
+state.json
 
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs
@@ -426,3 +426,4 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+state.json
