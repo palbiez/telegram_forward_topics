@@ -13,6 +13,7 @@
 *.session
 *.conf
 *.json
+*.old
 
 
 # User-specific files (MonoDevelop/Xamarin Studio)
