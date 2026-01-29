@@ -19,7 +19,7 @@ LIMIT 50;
 -- Replace :TOP_ID with actual number, e.g. 17503
 SELECT msg_id, reply_to_top_id, date_ts
 FROM messages
-WHERE chat_id = -1002324796452 AND reply_to_top_id = 2
+WHERE chat_id =  AND reply_to_top_id = 2
 ORDER BY msg_id ASC
 LIMIT 200;
 

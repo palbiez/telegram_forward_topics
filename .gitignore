@@ -39,7 +39,7 @@ bld/
 [Ll]og/
 [Ll]ogs/
 [vV]env/
-
+checkpoints/
 
 
 # Build results on 'Bin' directories
