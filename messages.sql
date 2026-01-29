@@ -1,0 +1,1 @@
+select * from messages where messages.source_chat_id = 3624069989;

@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
 """
-tgd_build_state.py
+tgd_build_state.py (multitarget, placeholders-per-target)
 
-Builds a state.json describing mappings between source forum topics and
-target forum topics (for later bulk-forward via Bot API).
+Produces state.json mapping source topics -> target topics and creates
+placeholders on each configured target. New mapping fields:
 
-Behavior:
-- Robust handling of Telethon GetForumTopicsRequest signature mismatches.
-- Normalise/validate topic ids and skip invalid topics (avoid topic id 0).
-- When no anchor/placeholder message exists in the target topic, create one
-  and store its id in state.json (no additional flag required).
-- Use aiogram 3.x conventions (aiogram.exceptions).
-- Respect tgd_config.py variable names for configuration.
-- Support richer DEBUG logging when LOG_LEVEL is set to DEBUG in config.
+- placeholders: dict mapping target_bot_chat_id -> placeholder_msg_id (or None)
+- assigned_target: the chosen target for this topic (based on stable hash)
 
-Notes:
-- The bot must be admin with `can_manage_topics` / `can_send_messages` to create topics and messages.
-- The script is conservative with retries and FloodWait handling.
+Distribution policy: stable hash(topic_id) % n_targets (round-robin-like by hash).
+This keeps topic -> target assignment deterministic across runs.
+
+This file is a drop-in replacement for the previous tgd_build_state.py with the
+multitarget behaviour requested.
 """
 
 from __future__ import annotations
@@ -47,7 +43,11 @@ api_hash = getattr(cfg, "api_hash", None)
 session = getattr(cfg, "session", "user_session")
 bot_token = getattr(cfg, "bot_token", None)
 STATE_FILE = getattr(cfg, "STATE_FILE", getattr(cfg, "state_file", "state.json"))
-TARGET_GROUP = getattr(cfg, "TARGET_GROUP", None)
+# accept both single TARGET_GROUP (compat) and TARGET_GROUPS list
+TARGET_GROUPS = getattr(cfg, "TARGET_GROUPS", None) or getattr(cfg, "TARGET_GROUP", None)
+if isinstance(TARGET_GROUPS, (str, bytes)):
+    TARGET_GROUPS = [TARGET_GROUPS]
+TARGET_GROUPS = TARGET_GROUPS or []
 SOURCE_GROUPS = getattr(cfg, "SOURCE_GROUPS", []) or []
 LOG_DIR = getattr(cfg, "LOG_DIR", "logs")
 LOG_LEVEL = getattr(cfg, "LOG_LEVEL", "INFO")
@@ -81,11 +81,6 @@ def _safe_int(v: Any) -> Optional[int]:
 
 
 def _extract_topic_id(obj: Any) -> Optional[int]:
-    """
-    Robustly extract a topic id from a Telethon/aiogram object or dict.
-    Accepts attribute names commonly used across versions.
-    """
-    # object attributes to try (approximate)
     for attr in ("topic_id", "id", "topic", "top_id", "message_thread_id", "reply_to_top_id"):
         if hasattr(obj, attr):
             try:
@@ -95,7 +90,6 @@ def _extract_topic_id(obj: Any) -> Optional[int]:
                 return _safe_int(v)
             except Exception:
                 continue
-    # dict-like fallback
     if isinstance(obj, dict):
         for key in ("topic_id", "id", "top_id", "message_thread_id", "reply_to_top_id"):
             if key in obj:
@@ -104,21 +98,13 @@ def _extract_topic_id(obj: Any) -> Optional[int]:
 
 
 async def resolve_chat_id(client: TelegramClient, ref: str) -> int:
-    """
-    Resolve a t.me link or username to a Bot-API-style chat id (-100...).
-    Returns int(-100<raw_id>).
-    """
     ent = await client.get_entity(ref)
     raw = int(getattr(ent, "id"))
     return int(f"-100{raw}")
 
 
 async def get_forum_topics_robust(client: TelegramClient, src_ent: Any) -> List[Any]:
-    """
-    Call GetForumTopicsRequest robustly across Telethon versions and return list of topic items.
-    """
     try:
-        # Preferred full-argument call (works with many Telethon builds)
         resp = await client(
             GetForumTopicsRequest(peer=src_ent, offset_date=0, offset_id=0, offset_topic=0, limit=100)
         )
@@ -126,14 +112,12 @@ async def get_forum_topics_robust(client: TelegramClient, src_ent: Any) -> List[
         return list(topics)
     except TypeError as e:
         LOG.debug("GetForumTopicsRequest signature mismatch: %s - trying fallback", e)
-        # fallback signatures attempted
         try:
             resp = await client(GetForumTopicsRequest(src_ent))
             topics = getattr(resp, "topics", None) or []
             return list(topics)
         except Exception as e2:
             LOG.debug("Fallback GetForumTopicsRequest(peer) failed: %s", e2)
-            # last attempt: convenience helper if present
             try:
                 helper = getattr(client, "get_forum_topics", None)
                 if callable(helper):
@@ -149,6 +133,42 @@ async def get_forum_topics_robust(client: TelegramClient, src_ent: Any) -> List[
     return []
 
 
+async def build_existing_target_topics_map(client: TelegramClient, target_ref: str) -> Dict[str, Tuple[int, Optional[int]]]:
+    try:
+        target_ent = await client.get_entity(target_ref)
+    except Exception as e:
+        LOG.warning("Could not resolve target entity for existing-topic scan: %s", e)
+        return {}
+
+    topics = await get_forum_topics_robust(client, target_ent)
+    m: Dict[str, Tuple[int, Optional[int]]] = {}
+    for t in topics:
+        try:
+            title = getattr(t, "title", None) or getattr(t, "name", None)
+        except Exception:
+            title = None
+        title = str(title) if title is not None else None
+        if not title:
+            continue
+        thread_id = _extract_topic_id(t)
+        top_msg = None
+        for cand in ("top_message_id", "top_msg_id", "top_msg", "topic_message_id"):
+            if hasattr(t, cand):
+                top_msg = _safe_int(getattr(t, cand))
+                if top_msg:
+                    break
+        if top_msg is None and isinstance(t, dict):
+            for key in ("top_message_id", "top_msg_id", "top_msg", "topic_message_id"):
+                if key in t:
+                    top_msg = _safe_int(t.get(key))
+                    if top_msg:
+                        break
+        if thread_id:
+            m[title] = (int(thread_id), int(top_msg) if top_msg else None)
+    LOG.debug("Existing target topics discovered: %s", list(m.keys()))
+    return m
+
+
 async def create_target_topic_and_anchor_with_retry(
     bot: Optional[Bot],
     target_chat_bot_id: int,
@@ -156,12 +176,6 @@ async def create_target_topic_and_anchor_with_retry(
     placeholder_text: str,
     max_attempts: int = 6,
 ) -> Tuple[Optional[int], Optional[int]]:
-    """
-    Create a forum topic (if possible) and post a placeholder message inside it.
-    Returns (created_topic_thread_id, placeholder_message_id).
-    On failure returns (None, None).
-    Respects TelegramRetryAfter and network errors.
-    """
     if not bot:
         LOG.warning("No bot configured; cannot create target topic '%s' in %s", topic_name, target_chat_bot_id)
         return None, None
@@ -172,21 +186,15 @@ async def create_target_topic_and_anchor_with_retry(
         attempt += 1
         try:
             LOG.debug("Creating forum topic in %s: '%s' (attempt %s/%s)", target_chat_bot_id, topic_name, attempt, max_attempts)
-
-            # Try direct wrapper if available
             created = None
             try:
-                # prefer object-style call if available
                 if hasattr(bot, "create_forum_topic"):
                     created = await bot.create_forum_topic(chat_id=int(target_chat_bot_id), name=topic_name)
                 else:
-                    # fallback to raw method wrapper
                     created = await bot(CreateForumTopic(chat_id=int(target_chat_bot_id), name=topic_name))
-            except Exception as e:
-                # some aiogram builds raise TelegramBadRequest / TypeError - bubble up for handling below
+            except Exception:
                 raise
 
-            # extract topic id
             created_topic_id = None
             if created is not None:
                 if hasattr(created, "message_thread_id"):
@@ -199,7 +207,6 @@ async def create_target_topic_and_anchor_with_retry(
 
             placeholder_msg_id = None
             if created_topic_id:
-                # send placeholder message inside the created topic
                 send_attempt = 0
                 while send_attempt < 5:
                     send_attempt += 1
@@ -209,37 +216,31 @@ async def create_target_topic_and_anchor_with_retry(
                             sent = await bot.send_message(chat_id=int(target_chat_bot_id), text=placeholder_text, message_thread_id=int(created_topic_id))
                         else:
                             sent = await bot(SendMessage(chat_id=int(target_chat_bot_id), text=placeholder_text, message_thread_id=int(created_topic_id)))
-                        # extract message id from response
                         if hasattr(sent, "message_id"):
-                            placeholder_msg_id = _safe_int(getattr(sent, "message_id"))
-                        elif hasattr(sent, "message_id"):  # redundant but explicit
                             placeholder_msg_id = _safe_int(getattr(sent, "message_id"))
                         elif isinstance(sent, dict) and "message_id" in sent:
                             placeholder_msg_id = _safe_int(sent["message_id"])
                         else:
-                            # some wrappers return 'message' object in .result or raw dict; best-effort
                             try:
                                 placeholder_msg_id = _safe_int(getattr(sent, "id", None) or sent.get("id") if isinstance(sent, dict) else None)
                             except Exception:
                                 placeholder_msg_id = None
                         LOG.debug("Placeholder created message_id=%s", placeholder_msg_id)
                         break
+                    except TelegramRetryAfter as e:
+                        sleep_s = int(getattr(e, "retry_after", 5)) + int(FLOODWAIT_BUFFER)
+                        LOG.warning("Bot API rate-limited while sending placeholder: retry_after=%s; sleeping %ss", getattr(e, "retry_after", None), sleep_s)
+                        await asyncio.sleep(sleep_s)
+                        continue
+                    except TelegramNetworkError as e:
+                        backoff = min(60.0, base_sleep * (2 ** send_attempt)) + random.random()
+                        LOG.warning("Network error while sending placeholder (attempt %s): %s; sleeping %.1fs", send_attempt, e, backoff)
+                        await asyncio.sleep(backoff)
+                        continue
                     except Exception as e:
-                        # handle rate limit on sending
-                        if isinstance(e, TelegramRetryAfter):
-                            sleep_s = int(getattr(e, "retry_after", 5)) + int(FLOODWAIT_BUFFER)
-                            LOG.warning("Bot API rate-limited while sending placeholder: retry_after=%s; sleeping %ss", getattr(e, "retry_after", None), sleep_s)
-                            await asyncio.sleep(sleep_s)
-                            continue
-                        if isinstance(e, TelegramNetworkError):
-                            backoff = min(60.0, base_sleep * (2 ** send_attempt)) + random.random()
-                            LOG.warning("Network error while sending placeholder (attempt %s): %s; sleeping %.1fs", send_attempt, e, backoff)
-                            await asyncio.sleep(backoff)
-                            continue
                         LOG.warning("Failed to send placeholder message into created topic (attempt %s): %s", send_attempt, e)
                         break
 
-            # success (maybe placeholder_msg_id is None but topic exists)
             return created_topic_id, placeholder_msg_id
 
         except TelegramRetryAfter as e:
@@ -254,7 +255,6 @@ async def create_target_topic_and_anchor_with_retry(
             continue
         except TelegramBadRequest as e:
             LOG.warning("Bot API rejected CreateForumTopic: %s", e)
-            # likely unrecoverable for this topic; return failure
             return None, None
         except Exception as e:
             LOG.exception("Unexpected error while creating topic '%s' in %s: %s", topic_name, target_chat_bot_id, e)
@@ -271,17 +271,14 @@ async def ensure_placeholder_for_target_topic(
     desired_topic_id: int,
     source_title: str,
 ) -> Optional[int]:
-    """
-    Ensure there is a placeholder message for a given desired_topic_id in the target chat.
-    Return the message id of the placeholder (existing or newly created), or None on failure.
-    """
-    # Try to fetch the message by id first (some setups store top_message_id as topic id)
+    if int(desired_topic_id) == 1:
+        LOG.info("Skipping creation/check for topic id 1 (unthreaded) in target %s", target_bot_chat_id)
+        return None
+
     try:
         raw_target = int(str(target_bot_chat_id).lstrip("-"))
-        # Telethon get_messages supports ids as int or list
         msg = await client.get_messages(entity=raw_target, ids=desired_topic_id)
         if msg:
-            # msg can be Message or list; normalize
             if hasattr(msg, "__len__") and not isinstance(msg, dict):
                 candidate = msg[0] if len(msg) > 0 else None
             else:
@@ -296,12 +293,10 @@ async def ensure_placeholder_for_target_topic(
     except Exception as e:
         LOG.debug("Could not fetch message id %s in target %s: %s", desired_topic_id, target_bot_chat_id, e)
 
-    # If not found and bot available, create a forum topic and placeholder message
     if not bot:
         LOG.warning("No bot configured: cannot create placeholder for target_topic=%s in %s", desired_topic_id, target_bot_chat_id)
         return None
 
-    # create a topic named exactly as source_title; placeholder message inside will be the anchor
     topic_name = str(source_title or f"topic-{desired_topic_id}")
     placeholder_text = f"Migration Anchor - {topic_name}"
     LOG.info("Creating forum topic in target %s: %s", target_bot_chat_id, topic_name)
@@ -314,15 +309,70 @@ async def ensure_placeholder_for_target_topic(
     )
 
     if created_topic_id:
-        # if placeholder created, return message id or created_topic_id as fallback
         return int(placeholder_msg_id) if placeholder_msg_id else int(created_topic_id)
 
     LOG.warning("Could not create or determine placeholder for target_topic=%s in %s", desired_topic_id, target_bot_chat_id)
     return None
 
 
+def choose_target_for_topic(source_topic_id: int, target_bot_ids: List[int]) -> int:
+    """
+    Deterministic assignment: stable hash modulo number of targets.
+    Returns the chosen target_bot_id.
+    """
+    if not target_bot_ids:
+        raise ValueError("No targets available for assignment")
+    idx = (hash(int(source_topic_id)) & 0x7FFFFFFF) % len(target_bot_ids)
+    return int(target_bot_ids[idx])
+
+async def send_placeholder_with_retries(bot: Bot, chat_id: int, thread_id: int, text: str, max_attempts: int = 6) -> Optional[int]:
+    """
+    Send a placeholder message into `chat_id` / `thread_id` with retries and
+    FloodWait/Network backoff handling. Returns message_id on success or None.
+    """
+    attempt = 0
+    base_sleep = 1.0
+    while attempt < max_attempts:
+        attempt += 1
+        try:
+            sent = await bot.send_message(chat_id=int(chat_id), text=text, message_thread_id=int(thread_id))
+            # extract message id if possible
+            msgid = _safe_int(getattr(sent, "message_id", None)) if sent else None
+            LOG.info("Sent placeholder to %s thread %s -> message_id=%s (attempt %s/%s)", chat_id, thread_id, msgid, attempt, max_attempts)
+            # short pause to avoid tight bursts
+            await asyncio.sleep(0.15)
+            return int(msgid) if msgid else None
+        except TelegramRetryAfter as e:
+            retry_after = int(getattr(e, "retry_after", 5))
+            sleep_s = retry_after + int(FLOODWAIT_BUFFER)
+            LOG.warning("Bot API rate-limited while sending placeholder to %s thread %s: retry_after=%s. Sleeping %ss (attempt %s/%s)",
+                        chat_id, thread_id, retry_after, sleep_s, attempt, max_attempts)
+            await asyncio.sleep(sleep_s)
+            continue
+        except TelegramNetworkError as e:
+            backoff = min(60.0, base_sleep * (2 ** attempt)) + random.random()
+            LOG.warning("Network error while sending placeholder to %s thread %s (attempt %s): %s; sleeping %.1fs",
+                        chat_id, thread_id, attempt, e, backoff)
+            await asyncio.sleep(backoff)
+            continue
+        except Exception as e:
+            # best-effort: if exception exposes retry_after attribute, respect it
+            retry_after = getattr(e, "retry_after", None) or getattr(e, "seconds", None)
+            if retry_after:
+                sleep_s = int(retry_after) + int(FLOODWAIT_BUFFER)
+                LOG.warning("Could not send placeholder to %s thread %s: %s. Will sleep %s s (attempt %s/%s).",
+                            chat_id, thread_id, e, sleep_s, attempt, max_attempts)
+                await asyncio.sleep(sleep_s)
+                continue
+            LOG.warning("Failed to send placeholder to %s thread %s on attempt %s: %s; sleeping 1s", chat_id, thread_id, attempt, e)
+            await asyncio.sleep(1.0)
+            continue
+    LOG.error("Exceeded max attempts (%s) sending placeholder to %s thread %s", max_attempts, chat_id, thread_id)
+    return None
+
+
 async def main():
-    LOG.info("Starting tgd_build_state")
+    LOG.info("Starting tgd_build_state (multitarget)")
 
     if api_id is None or api_hash is None:
         LOG.error("api_id/api_hash not found in tgd_config.py; aborting")
@@ -337,21 +387,66 @@ async def main():
     LOG.info("Telethon started with session '%s'", session or "user_session")
 
     try:
-        # resolve target group
-        if TARGET_GROUP is None:
-            LOG.error("TARGET_GROUP not configured in tgd_config.py; aborting")
-            raise SystemExit("TARGET_GROUP missing")
+        if not TARGET_GROUPS:
+            LOG.error("No TARGET_GROUPS configured in tgd_config.py; aborting")
+            raise SystemExit("TARGET_GROUPS missing")
 
-        try:
-            target_bot_id = await resolve_chat_id(client, TARGET_GROUP)
-            LOG.info("Resolved target: %s -> bot_api_id=%s", TARGET_GROUP, target_bot_id)
-        except Exception as e:
-            LOG.exception("Could not resolve target group %s: %s", TARGET_GROUP, e)
-            raise
+        resolved_targets: List[Dict[str, Any]] = []
+        for tg in TARGET_GROUPS:
+            try:
+                bot_id = await resolve_chat_id(client, tg)
+                LOG.info("Resolved target: %s -> bot_api_id=%s", tg, bot_id)
+                resolved_targets.append({"ref": tg, "bot_chat_id": int(bot_id)})
+            except Exception as e:
+                LOG.warning("Could not resolve target %s: %s", tg, e)
+
+        if not resolved_targets:
+            LOG.error("No targets resolved successfully; aborting")
+            raise SystemExit("No targets resolved")
+
+        # build existing topics map per target
+        per_target_existing: Dict[int, Dict[str, Tuple[int, Optional[int]]]] = {}
+        for tgt in resolved_targets:
+            try:
+                per_target_existing[tgt["bot_chat_id"]] = await build_existing_target_topics_map(client, tgt["ref"])
+            except Exception as e:
+                LOG.warning("Failed to enumerate topics for target %s: %s", tgt, e)
+                per_target_existing[tgt["bot_chat_id"]] = {}
+
+        # ensure placeholders for existing topics on each target (skip thread 1)
+        for tgt in resolved_targets:
+            bot_chat_id = int(tgt["bot_chat_id"])
+            tgt_ref = tgt["ref"]
+            etopics = per_target_existing.get(bot_chat_id, {})
+            if not etopics:
+                continue
+            for title, (thread_id, top_msg) in list(etopics.items()):
+                if int(thread_id) == 1:
+                    LOG.debug("Skipping existing target thread 1 for title=%s on %s", title, bot_chat_id)
+                    continue
+                if top_msg:
+                    LOG.debug("Target %s topic '%s' already has top_msg=%s", bot_chat_id, title, top_msg)
+                    continue
+                # create placeholder in existing thread (use correct bot_chat_id and update per_target_existing)
+                if bot:
+                    try:
+                        placeholder = await send_placeholder_with_retries(bot, bot_chat_id, int(thread_id), f"Migration Anchor - {title}")
+                        # update the per-target map with found placeholder (may be None)
+                        per_target_existing.setdefault(bot_chat_id, {})[title] = (int(thread_id), int(placeholder) if placeholder else None)
+                        if placeholder:
+                            LOG.info("Created placeholder in target %s for topic '%s': message_id=%s", bot_chat_id, title, placeholder)
+                        else:
+                            LOG.warning("Placeholder call returned no message_id for target %s topic '%s'", bot_chat_id, title)
+                        # polite pause between placeholder creations
+                        await asyncio.sleep(0.2)
+                    except Exception as e:
+                        LOG.warning("Could not create placeholder on target %s for topic '%s': %s", bot_chat_id, title, e)
+                else:
+                    LOG.warning("No bot configured; cannot post placeholder into existing topic '%s' on %s", title, bot_chat_id)
 
         state: Dict[str, Any] = {
             "generated_at": int(time.time()),
-            "chat_ids": {"target": {"chat_id": int(target_bot_id)}, "sources": []},
+            "chat_ids": {"targets": [{"chat_id": int(t["bot_chat_id"]), "ref": t["ref"]} for t in resolved_targets], "sources": []},
             "mappings": {},
         }
 
@@ -362,12 +457,11 @@ async def main():
                 raw_src_id = int(getattr(src_ent, "id"))
                 bot_src_id = int(f"-100{raw_src_id}")
                 LOG.info("Resolved source: %s -> raw_id=%s bot_api_id=%s", src, raw_src_id, bot_src_id)
-                state["chat_ids"]["sources"].append({"chat_id": int(bot_src_id)})
+                state["chat_ids"]["sources"].append({"chat_id": int(bot_src_id), "ref": src})
             except Exception as e:
                 LOG.warning("Failed to resolve source %s: %s", src, e)
                 continue
 
-            # fetch topics for this source
             topics = await get_forum_topics_robust(client, src_ent)
             LOG.info("Found %s raw topics for source %s", len(topics), src)
 
@@ -377,74 +471,96 @@ async def main():
                 if not src_topic_id or src_topic_id == 0:
                     LOG.debug("Skipping invalid/zero topic id from topic object: %s", t)
                     continue
-                # title extraction
+                if int(src_topic_id) == 1:
+                    LOG.info("Skipping source topic 1 (unthreaded) for source %s", src)
+                    continue
                 title = None
                 try:
                     title = getattr(t, "title", None) or getattr(t, "name", None)
                 except Exception:
                     title = None
                 title = str(title) if title is not None else f"topic-{src_topic_id}"
-
-                # try to detect top_message id
                 top_msg = None
                 for cand in ("top_message_id", "top_msg_id", "top_msg", "topic_message_id"):
                     if hasattr(t, cand):
                         top_msg = _safe_int(getattr(t, cand))
                         if top_msg:
                             break
-                # dict fallback
                 if top_msg is None and isinstance(t, dict):
                     for key in ("top_message_id", "top_msg_id", "top_msg", "topic_message_id"):
                         if key in t:
                             top_msg = _safe_int(t.get(key))
                             if top_msg:
                                 break
-
                 normalized.append({"topic_id": int(src_topic_id), "title": title, "top_msg": top_msg})
 
             LOG.info("Normalized %s topics for source %s", len(normalized), src)
 
-            # for each normalized topic: ensure mapping entry and placeholder
+            # for each normalized topic: build mapping and ensure placeholders on ALL targets
+            target_bot_ids = [int(t["bot_chat_id"]) for t in resolved_targets]
             for nt in normalized:
                 source_topic_id = int(nt["topic_id"])
                 source_top_message_id = int(nt["top_msg"]) if nt.get("top_msg") else None
                 source_title = nt.get("title") or f"topic-{source_topic_id}"
 
-                # default map: same numeric id on target
-                target_topic_id = source_topic_id
+                # placeholders per target
+                placeholders: Dict[str, Optional[int]] = {}
+                for tgt in resolved_targets:
+                    tgt_id = int(tgt["bot_chat_id"])
+                    tgt_ref = tgt["ref"]
+                    # check if topic exists with same title on this target
+                    existing = per_target_existing.get(tgt_id, {})
+                    found = existing.get(source_title)
+                    if found:
+                        existing_thread_id, existing_top_msg = found
+                        # thread 1: skip (unthreaded bucket)
+                        if int(existing_thread_id) == 1:
+                            placeholders[str(tgt_id)] = None
+                        elif existing_top_msg:
+                            placeholders[str(tgt_id)] = int(existing_top_msg)
+                        else:
+                            # no top_msg recorded -> send placeholder into this existing thread
+                            ph = None
+                            if bot:
+                                try:
+                                    ph = await send_placeholder_with_retries(bot, tgt_id, int(existing_thread_id), f"Migration Anchor - {source_title}")
+                                    # update per_target_existing for future runs
+                                    per_target_existing.setdefault(tgt_id, {})[source_title] = (int(existing_thread_id), int(ph) if ph else None)
+                                    if ph:
+                                        LOG.info("Created placeholder on target %s for existing thread %s -> msg=%s", tgt_id, existing_thread_id, ph)
+                                except Exception as e:
+                                    LOG.warning("Failed to create placeholder on target %s for existing thread %s: %s", tgt_id, existing_thread_id, e)
+                            placeholders[str(tgt_id)] = int(ph) if ph else None
+                    else:
+                        # topic does not exist on this target -> try create topic + placeholder
+                        ph = None
+                        try:
+                            ph = await ensure_placeholder_for_target_topic(bot=bot, client=client, target_bot_chat_id=tgt_id, desired_topic_id=source_topic_id, source_title=source_title)
+                            if ph:
+                                LOG.info("Created placeholder on target %s for new topic '%s' -> msg=%s", tgt_id, source_title, ph)
+                        except Exception as e:
+                            LOG.warning("Error ensuring placeholder on target %s for source_topic %s: %s", tgt_id, source_topic_id, e)
+                        placeholders[str(tgt_id)] = int(ph) if ph else None
 
-                # ensure placeholder message exists in target
-                placeholder_msg_id = None
-                try:
-                    placeholder_msg_id = await ensure_placeholder_for_target_topic(
-                        bot=bot,
-                        client=client,
-                        target_bot_chat_id=target_bot_id,
-                        desired_topic_id=target_topic_id,
-                        source_title=source_title,
-                    )
-                except Exception as e:
-                    LOG.warning("Error ensuring placeholder for target_topic=%s: %s", target_topic_id, e)
+                # deterministic assignment of one target for the topic (stable hash)
+                assigned_target = choose_target_for_topic(source_topic_id, target_bot_ids)
 
-                # write mapping into state
+                # write mapping
                 state["mappings"][str(source_topic_id)] = {
                     "source_topic_id": int(source_topic_id),
                     "source_title": source_title,
                     "source_top_message_id": int(source_top_message_id) if source_top_message_id else None,
-                    "target_topic_id": int(target_topic_id),
-                    "placeholder_msg_id": int(placeholder_msg_id) if placeholder_msg_id else None,
-                    "target_top_message": int(placeholder_msg_id) if placeholder_msg_id else None,
+                    # keep numeric target_topic_id for compatibility: choose assigned target's numeric id (use same id as source by default)
+                    "target_topic_id": int(source_topic_id),
+                    "placeholders": placeholders,
+                    "assigned_target": int(assigned_target),
+                    "placeholder_msg_id": int(placeholders.get(str(assigned_target))) if placeholders.get(str(assigned_target)) else None,
+                    "target_top_message": int(placeholders.get(str(assigned_target))) if placeholders.get(str(assigned_target)) else None,
                     "source_chat_id": bot_src_id,
                     "source_thread_id_discovered": None,
                 }
 
-                LOG.info(
-                    "Mapping created: src_topic=%s title=%s -> target_topic=%s placeholder_msg=%s",
-                    source_topic_id,
-                    source_title,
-                    target_topic_id,
-                    placeholder_msg_id,
-                )
+                LOG.info("Mapping created: src_topic=%s title=%s -> assigned_target=%s placeholders=%s", source_topic_id, source_title, assigned_target, {k: v for k, v in placeholders.items() if v})
 
             # persist after each source
             try:

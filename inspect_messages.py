@@ -10,7 +10,7 @@ OUT = Path("inspect_sample.json")
 
 EXAMPLES = {
     # chat_id: [list of sample message ids]
-    -1002324796452: [17503, 17502, 17501, 17499, 17458, 17459]  # passe an / erweitere falls nötig
+    2324796452: [1973, 1970, 1969]  # passe an / erweitere falls nötig
 }
 
 async def main():

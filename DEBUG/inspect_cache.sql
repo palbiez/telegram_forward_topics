@@ -19,7 +19,7 @@ LIMIT 50;
 -- Replace :TOP_ID with actual number, e.g. 17503
 SELECT msg_id, reply_to_top_id, date_ts
 FROM messages
-WHERE chat_id = -1002324796452 AND reply_to_top_id = :TOP_ID
+WHERE chat_id = -1002324796452 AND reply_to_top_id = 2
 ORDER BY msg_id ASC
 LIMIT 200;
 
@@ -30,6 +30,7 @@ WHERE chat_id = -1002324796452 AND reply_to_top_id IS NULL
 ORDER BY msg_id DESC
 LIMIT 50;
 
+SELECT * from messages WHEre reply_to_top_id = 2;
 -- 5) Show distribution of reply_to_top_id counts (for quick histogram)
 SELECT
   CASE
