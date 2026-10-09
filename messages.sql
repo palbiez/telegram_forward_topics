@@ -1,1 +1,1 @@
-select * from messages where messages.source_chat_id = 3624069989;
+select * from messages where msg_id = 982

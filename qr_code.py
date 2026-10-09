@@ -1,35 +1,35 @@
+#!/usr/bin/env python3
+"""Authorize a Telethon user session via Telegram QR login."""
+
 import asyncio
-from telethon import TelegramClient
+
 import qrcode
+from telethon import TelegramClient
 
-api_id = 31509523
-api_hash = "1b707ed6c67aafb8cc1bf09b0120fa85"
-session = "user_session"
+from tgd_config import api_hash, api_id, session
 
-async def main():
-    client = TelegramClient(session, api_id, api_hash)
+
+async def main() -> None:
+    client = TelegramClient(session or "user_session", api_id, api_hash)
     await client.connect()
 
     if not await client.is_user_authorized():
-        qr = await client.qr_login()
-        print("\n📱 QR-Code scannen:")
-        print("Telegram → Einstellungen → Geräte → Gerät hinzufügen\n")
+        qr_login = await client.qr_login()
+        print("\nScan the QR code in Telegram: Settings -> Devices -> Link Desktop Device\n")
 
-        # ASCII QR ohne console-Module
         qr_img = qrcode.QRCode(border=1)
-        qr_img.add_data(qr.url)
+        qr_img.add_data(qr_login.url)
         qr_img.make(fit=True)
 
-        # ASCII-Ausgabe
-        qr_matrix = qr_img.get_matrix()
-        for row in qr_matrix:
+        for row in qr_img.get_matrix():
             print("".join("██" if cell else "  " for cell in row))
 
-        await qr.wait()
+        await qr_login.wait()
 
     me = await client.get_me()
-    print(f"\n✅ Eingeloggt als {me.first_name} ({me.id})")
+    print(f"\nLogged in as {getattr(me, 'first_name', 'unknown')} ({getattr(me, 'id', 'unknown')})")
     await client.disconnect()
 
-asyncio.run(main())
 
+if __name__ == "__main__":
+    asyncio.run(main())

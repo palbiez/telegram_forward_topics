@@ -1,5 +1,9 @@
 # Telegram Topic Forward Migration (Telethon 1.42 + Bot API)
 
+Kanonischer konsolidierter Stand fuer die zusammengefuehrten lokalen Varianten
+`tgd`, `with_bot`, `telegram` und `tgd142`. Details zur Konsolidierung stehen in
+`docs/PROJECT_CONSOLIDATION.md`.
+
 This project migrates messages (including media) from one or more **source forum topics** into a **target forum group**, preserving topic routing.
 
 Key constraints (by design)
@@ -20,7 +24,7 @@ Install:
 
 ```bash
 python -m pip install --upgrade pip
-python -m pip install telethon==1.42 aiogram
+python -m pip install -r requirements.txt
 ```
 
 ---
@@ -33,7 +37,8 @@ Copy `tgd_configuration.example` to `tgd_configuration.conf` next to `tgd_config
 * `[groups] target_group / source_groups` — **invite links** or `@usernames` are accepted
 * `[forwarding] ...` — rate limiting and persistence settings
 
-**Bot token** is also available in config. Make sure that your configuration file is secured correctly
+`tgd_configuration.conf`, Telegram session files, logs, local databases,
+checkpoints and state files are ignored intentionally and must not be committed.
 
 
 ---

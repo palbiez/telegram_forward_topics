@@ -12,9 +12,15 @@
 *.env
 *.session
 *.conf
+*.db
+*.sqlite
 *.json
 *.old
 state.json
+state.json.*
+forwarded_uids.json
+message_cache.db
+tgd_migration.sqlite
 
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs
@@ -39,6 +45,7 @@ bld/
 [Ll]og/
 [Ll]ogs/
 [vV]env/
+.venv/
 checkpoints/
 
 

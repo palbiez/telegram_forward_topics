@@ -1,0 +1,30 @@
+[telegram]
+api_id = 123456
+api_hash = replace_with_telegram_api_hash
+session = user_session
+bot_token = 123456789:replace_with_bot_token
+
+[groups]
+target_groups =
+    https://t.me/+target_invite_or_username
+source_groups =
+    https://t.me/+source_invite_or_username
+
+[forwarding]
+forward_batch_size = 50
+concurrency = 1
+rate_limit_delay = 1.0
+floodwait_buffer = 5
+persist_forwarded_uids_file = forwarded_uids.json
+state_file = state.json
+
+[deduplication]
+enabled = true
+
+[state]
+checkpoint_dir = checkpoints
+snapshot_interval_messages = 2000
+
+[logging]
+log_dir = logs
+log_level = INFO

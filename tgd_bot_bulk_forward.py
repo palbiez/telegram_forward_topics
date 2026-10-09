@@ -215,15 +215,48 @@ def query_cache_for_topic(db_path: Path, src_chat_id: int, topic_ids: List[int],
         params.extend(top_message_candidates)
 
     if not where_clauses:
+        conn.close()
         return []
 
     where = " OR ".join(where_clauses)
-    sql = f"SELECT msg_id FROM messages WHERE chat_id = ? AND ({where}) ORDER BY msg_id ASC"
+    sql = f"SELECT msg_id, message_thread_id, reply_to_top_id FROM messages WHERE chat_id = ? AND ({where}) ORDER BY msg_id ASC"
     params = [src_chat_id] + params
     cur.execute(sql, params)
     rows = cur.fetchall()
+    if rows:
+        conn.close()
+        return [int(r[0]) for r in rows]
+
+    # --- Heuristischer Fallback: falls keine Treffer, versuche alternative Suche ---
+    # 1) Wenn top_message_candidates gegeben sind: suche alle Nachrichten, die reply_to_top_id == top_msg
+    if top_message_candidates:
+        placeholders = ",".join("?" for _ in top_message_candidates)
+        sql2 = f"SELECT msg_id FROM messages WHERE chat_id = ? AND reply_to_top_id IN ({placeholders}) ORDER BY msg_id ASC"
+        params2 = [src_chat_id] + top_message_candidates
+        cur.execute(sql2, params2)
+        rows2 = cur.fetchall()
+        if rows2:
+            conn.close()
+            return [int(r[0]) for r in rows2]
+
+    # 2) Falls das Topic tatsächlich message_thread_id benutzt, aber nicht gesetzt wurde:
+    #    Versuche Grobsuche: Nachrichten in einem Bereich um den top_message (±2000)
+    if top_message_candidates:
+        mids = []
+        for top in top_message_candidates:
+            if top:
+                lo = max(1, int(top) - 2000)
+                hi = int(top) + 2000
+                cur.execute("SELECT msg_id FROM messages WHERE chat_id = ? AND msg_id BETWEEN ? AND ? ORDER BY msg_id ASC", (src_chat_id, lo, hi))
+                rows3 = cur.fetchall()
+                for r in rows3:
+                    mids.append(int(r[0]))
+        if mids:
+            conn.close()
+            return sorted(set(mids))
+
     conn.close()
-    return [int(r[0]) for r in rows]
+    return []
 
 
 # ----------------- forwarding primitives -----------------
@@ -337,7 +370,7 @@ async def iterate_topic_message_ids(
     top_candidates = [int(src_top_msg_id)] if src_top_msg_id else []
 
     msg_ids = query_cache_for_topic(MSG_CACHE_DB, src_chat_id, topic_ids, top_candidates)
-    LOG.info("Cache query: chat=%s topic=%s -> %s messages", src_chat_id, src_topic_id, len(msg_ids))
+    LOG.info("Cache query: chat=%s topic=%s -> %s messages (topic_ids=%s top_candidates=%s)", src_chat_id, src_topic_id, len(msg_ids), topic_ids, top_candidates)
 
     # anchor heuristics (same as build_state helper behavior) omitted for brevity
     for mid in msg_ids:
@@ -374,7 +407,7 @@ async def forward_topic(
         if not batch:
             return
         try:
-            await forward_bulk(bot, int(target_chat_id), int(str(src_chat_id).lstrip("-")), batch, message_thread_id=target_thread_arg)
+            await forward_bulk(bot, int(target_chat_id), int(src_chat_id), batch, message_thread_id=target_thread_arg)
             for k in batch_keys:
                 forwarded.add(k)
             forwarded_count += len(batch)
@@ -471,19 +504,40 @@ async def estimate_topic_size(client: TelegramClient, src_chat_id: int, src_topi
             if count > 2000 and count % 500 == 0:
                 # early exit for very large topics; we'll use rough sizes
                 break
-        return count
+        # if nothing found but iter_messages returned zero, fall through to cache path
+        if count > 0:
+            return count
     except Exception:
         # fallback to cache
-        init_msg_cache()
-        await build_message_cache(client, src_chat_id)
-        msg_ids = query_cache_for_topic(MSG_CACHE_DB, src_chat_id, [int(src_topic_id)] if src_topic_id else [], [int(src_top_msg_id)] if src_top_msg_id else [])
-        return len(msg_ids)
+        pass
+
+    init_msg_cache()
+    await build_message_cache(client, src_chat_id)
+    msg_ids = query_cache_for_topic(MSG_CACHE_DB, src_chat_id, [int(src_topic_id)] if src_topic_id else [], [int(src_top_msg_id)] if src_top_msg_id else [])
+    size = len(msg_ids)
+    if size == 0:
+        # If no data, assume minimal size 1 so balancing doesn't dump everything into one target
+        return 1
+    return size
 
 
 def balance_topics_among_targets(topic_sizes: List[Tuple[int, int]], target_ids: List[int]) -> Dict[int, List[int]]:
     """Greedy bin-packing: assigns topics (topic_id,size) to targets to balance total sizes.
     Returns mapping target_id -> list of topic_ids.
     """
+    if not topic_sizes:
+        return {tid: [] for tid in target_ids}
+
+    # if all sizes are 1 or very small, distribute round-robin to avoid skew
+    sizes = [s for _, s in topic_sizes]
+    if max(sizes) <= 1:
+        result = {tid: [] for tid in target_ids}
+        i = 0
+        for topic_id, _ in topic_sizes:
+            result[target_ids[i % len(target_ids)]].append(int(topic_id))
+            i += 1
+        return result
+
     # initialize bins
     bins = {tid: {"size": 0, "topics": []} for tid in target_ids}
     # sort topics descending by size
@@ -531,7 +585,15 @@ async def main():
         for k, m in mappings.items():
             tid = int(m.get("source_topic_id"))
             src_chat_id = int(m.get("source_chat_id"))
+            # prefer explicit source_top_message_id; fall back to placeholder_msg_id or target_top_message
             top_msg = m.get("source_top_message_id")
+            if not top_msg:
+                # placeholder_msg_id may be integer or string; try both
+                top_msg = m.get("placeholder_msg_id") or m.get("target_top_message")
+            try:
+                top_msg = int(top_msg) if top_msg is not None else None
+            except Exception:
+                top_msg = None
             topic_list.append((tid, src_chat_id, top_msg))
 
         topic_sizes = []
@@ -577,19 +639,20 @@ async def main():
         # process in rr_order
         for tgt_chat_id, src_topic_id, mapping in rr_order:
             src_chat_id = int(mapping.get("source_chat_id"))
-            src_top_msg = mapping.get("source_top_message_id")
+            # derive top_msg for iterate_topic_message_ids
+            top_msg = mapping.get("source_top_message_id")
+            if not top_msg:
+                top_msg = mapping.get("placeholder_msg_id") or mapping.get("target_top_message")
+            try:
+                top_msg = int(top_msg) if top_msg is not None else None
+            except Exception:
+                top_msg = None
+
             # determine target_topic id from placeholders for this target if present
             placeholders = mapping.get("placeholders", {}) or {}
             placeholder_for_target = placeholders.get(str(tgt_chat_id)) or None
-            # if placeholder_for_target is numeric, use it as target_topic_id (this preserves topic id mapping)
-            target_topic_id = int(mapping.get("target_topic_id")) if mapping.get("target_topic_id") else None
-            # If placeholder exists and placeholder was a message id, keep target_topic_id as source topic id
-            # For safety: if placeholder_for_target is None but mapping.assigned_target had placeholder, use mapping.placeholder_msg_id
-            if placeholder_for_target:
-                # placeholder_for_target is likely message id (anchor) — we keep sending with thread id = source topic id
-                effective_thread = int(mapping.get("target_topic_id", src_topic_id))
-            else:
-                effective_thread = int(mapping.get("target_topic_id", src_topic_id))
+            # target_topic_id should remain the same as source_topic_id to preserve thread ids
+            effective_thread = int(mapping.get("target_topic_id", src_topic_id))
 
             LOG.info("Forwarding topic %s -> target %s thread %s", src_topic_id, tgt_chat_id, effective_thread)
 
@@ -602,7 +665,7 @@ async def main():
                     src_topic_id=int(src_topic_id),
                     target_topic_id=effective_thread,
                     forwarded=forwarded,
-                    src_top_message_id=src_top_msg,
+                    src_top_message_id=top_msg,
                 )
             except FloodWaitError as e:
                 sleep_s = int(getattr(e, "seconds", 0)) + int(FLOODWAIT_BUFFER)
@@ -617,7 +680,7 @@ async def main():
                     src_topic_id=int(src_topic_id),
                     target_topic_id=effective_thread,
                     forwarded=forwarded,
-                    src_top_message_id=src_top_msg,
+                    src_top_message_id=top_msg,
                 )
             except TelegramBadRequest as e:
                 LOG.error("BadRequest forwarding topic %s -> %s: %s", src_topic_id, tgt_chat_id, e)

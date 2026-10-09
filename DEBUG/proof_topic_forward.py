@@ -1,20 +1,33 @@
-# proof_topic_forward.py
-from aiogram import Bot
+#!/usr/bin/env python3
+"""Small diagnostic for Bot API topic forwarding.
+
+Values are read from environment variables so tokens and chat IDs are not stored
+in source control.
+"""
+
 import asyncio
+import os
 
-BOT_TOKEN = "8524803679:AAFNHsav9bPNrHEeIKFYI9Hb62d9zv5rB_M"
-CHAT_ID = -1002324796452
-TOPIC_ID = 743      # z. B. "Zoo"
-ANY_MSG_ID = 17458 # eine bekannte Message aus dem Topic
+from aiogram import Bot
 
-async def main():
-    bot = Bot(BOT_TOKEN)
-    await bot.forward_message(
-        chat_id=CHAT_ID,
-        from_chat_id=CHAT_ID,
-        message_id=ANY_MSG_ID,
-        message_thread_id=TOPIC_ID,
-    )
-    await bot.session.close()
 
-asyncio.run(main())
+async def main() -> None:
+    bot_token = os.environ["BOT_TOKEN"]
+    chat_id = int(os.environ["CHAT_ID"])
+    topic_id = int(os.environ["MESSAGE_THREAD_ID"])
+    message_id = int(os.environ["MESSAGE_ID"])
+
+    bot = Bot(bot_token)
+    try:
+        await bot.forward_message(
+            chat_id=chat_id,
+            from_chat_id=chat_id,
+            message_id=message_id,
+            message_thread_id=topic_id,
+        )
+    finally:
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

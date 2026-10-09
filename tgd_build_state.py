@@ -2,17 +2,9 @@
 """
 tgd_build_state.py (multitarget, placeholders-per-target)
 
-Produces state.json mapping source topics -> target topics and creates
-placeholders on each configured target. New mapping fields:
-
-- placeholders: dict mapping target_bot_chat_id -> placeholder_msg_id (or None)
-- assigned_target: the chosen target for this topic (based on stable hash)
-
-Distribution policy: stable hash(topic_id) % n_targets (round-robin-like by hash).
-This keeps topic -> target assignment deterministic across runs.
-
-This file is a drop-in replacement for the previous tgd_build_state.py with the
-multitarget behaviour requested.
+Patches applied: - avoid backfilling source_top_message_id from target placeholders
+- attempt discovery of source_thread_id via fetching representative messages
+- preserve existing behavior and update state.json with discovered fields
 """
 
 from __future__ import annotations
@@ -325,6 +317,7 @@ def choose_target_for_topic(source_topic_id: int, target_bot_ids: List[int]) -> 
     idx = (hash(int(source_topic_id)) & 0x7FFFFFFF) % len(target_bot_ids)
     return int(target_bot_ids[idx])
 
+
 async def send_placeholder_with_retries(bot: Bot, chat_id: int, thread_id: int, text: str, max_attempts: int = 6) -> Optional[int]:
     """
     Send a placeholder message into `chat_id` / `thread_id` with retries and
@@ -371,8 +364,52 @@ async def send_placeholder_with_retries(bot: Bot, chat_id: int, thread_id: int, 
     return None
 
 
+async def discover_source_thread_id(client: TelegramClient, raw_src_id: int, topic_id: int, top_msg_id: Optional[int]) -> Optional[int]:
+    """Try to discover the message_thread_id for a source topic by probing messages.
+    Returns an integer thread id if discovered, else None.
+    """
+    try:
+        # If top_msg_id is present, fetch it and inspect message_thread_id
+        if top_msg_id:
+            try:
+                m = await client.get_messages(entity=raw_src_id, ids=top_msg_id)
+                candidate = m[0] if hasattr(m, "__len__") and len(m) > 0 else m
+                mtid = getattr(candidate, "message_thread_id", None) if candidate else None
+                if mtid:
+                    return int(mtid)
+            except Exception:
+                pass
+
+        # fallback: try to fetch a single message by iterating with message_thread_id if supported
+        try:
+            async for msg in client.iter_messages(entity=raw_src_id, message_thread_id=topic_id, limit=1):
+                mtid = getattr(msg, "message_thread_id", None)
+                if mtid:
+                    return int(mtid)
+        except Exception:
+            # iter_messages may not accept message_thread_id in this Telethon build; ignore
+            pass
+
+        # last resort: fetch latest messages and look for reply_to_top_id or message_thread_id matching topic anchor
+        async for msg in client.iter_messages(entity=raw_src_id, limit=50):
+            mtid = getattr(msg, "message_thread_id", None)
+            if mtid:
+                # crude heuristic: if message_thread_id == topic_id or reply_to_top matches, accept
+                if int(mtid) == int(topic_id):
+                    return int(mtid)
+                rt = getattr(msg, "reply_to", None)
+                if rt:
+                    rtop = getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None)
+                    if rtop and int(rtop) == int(topic_id):
+                        return int(mtid)
+        return None
+    except Exception as e:
+        LOG.debug("discover_source_thread_id failed for src=%s topic=%s: %s", raw_src_id, topic_id, e)
+        return None
+
+
 async def main():
-    LOG.info("Starting tgd_build_state (multitarget)")
+    LOG.info("Starting tgd_build_state (multitarget, patched)")
 
     if api_id is None or api_hash is None:
         LOG.error("api_id/api_hash not found in tgd_config.py; aborting")
@@ -503,6 +540,15 @@ async def main():
                 source_top_message_id = int(nt["top_msg"]) if nt.get("top_msg") else None
                 source_title = nt.get("title") or f"topic-{source_topic_id}"
 
+                # try to discover source_thread_id (best-effort)
+                discovered_thread = None
+                try:
+                    discovered_thread = await discover_source_thread_id(client, raw_src_id, source_topic_id, source_top_message_id)
+                    if discovered_thread:
+                        LOG.info("Discovered source thread id=%s for source %s topic %s", discovered_thread, raw_src_id, source_topic_id)
+                except Exception as e:
+                    LOG.debug("discover_source_thread_id raised: %s", e)
+
                 # placeholders per target
                 placeholders: Dict[str, Optional[int]] = {}
                 for tgt in resolved_targets:
@@ -527,7 +573,7 @@ async def main():
                                     # update per_target_existing for future runs
                                     per_target_existing.setdefault(tgt_id, {})[source_title] = (int(existing_thread_id), int(ph) if ph else None)
                                     if ph:
-                                        LOG.info("Created placeholder on target %s for existing thread %s -> msg=%s", tgt_id, existing_thread_id, ph)
+                                        LOG.info("Created placeholder in target %s for existing thread %s -> msg=%s", tgt_id, existing_thread_id, ph)
                                 except Exception as e:
                                     LOG.warning("Failed to create placeholder on target %s for existing thread %s: %s", tgt_id, existing_thread_id, e)
                             placeholders[str(tgt_id)] = int(ph) if ph else None
@@ -545,6 +591,9 @@ async def main():
                 # deterministic assignment of one target for the topic (stable hash)
                 assigned_target = choose_target_for_topic(source_topic_id, target_bot_ids)
 
+                # DO NOT backfill source_top_message_id from target placeholders.
+                # source_top_message_id must be an ID in the source chat (if known from topic info or discovery).
+
                 # write mapping
                 state["mappings"][str(source_topic_id)] = {
                     "source_topic_id": int(source_topic_id),
@@ -557,7 +606,7 @@ async def main():
                     "placeholder_msg_id": int(placeholders.get(str(assigned_target))) if placeholders.get(str(assigned_target)) else None,
                     "target_top_message": int(placeholders.get(str(assigned_target))) if placeholders.get(str(assigned_target)) else None,
                     "source_chat_id": bot_src_id,
-                    "source_thread_id_discovered": None,
+                    "source_thread_id_discovered": int(discovered_thread) if discovered_thread else None,
                 }
 
                 LOG.info("Mapping created: src_topic=%s title=%s -> assigned_target=%s placeholders=%s", source_topic_id, source_title, assigned_target, {k: v for k, v in placeholders.items() if v})
